@@ -11,6 +11,7 @@ Auth modes:
                   ALLOW_LOCAL_LOGIN=1 is set.
 Optionally restrict who may sign in: ALLOWED_EMAILS=a@x.com,b@y.com
 """
+import json
 import os
 import re
 import secrets
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 from src import store  # noqa: E402
+from src.shop.models import REGIONS  # noqa: E402
 
 store.init()
 OUTPUT = ROOT / "output"
@@ -90,6 +92,8 @@ def _adopt_legacy_reports(uid: int):
 
 @app.before_request
 def guard():
+    if request.method == "HEAD":        # health checks / uptime probes
+        return "", 200
     p = request.path
     if p.startswith(("/login", "/auth/")) or p == "/favicon.ico":
         return None
@@ -257,11 +261,105 @@ def api_run():
     return jsonify(ok=True)
 
 
+@app.post("/api/products/run")
+def api_products_run():
+    uid = session["uid"]
+    st = run_state(uid)
+    with runs_lock:
+        if st["running"]:
+            return jsonify(error="You already have a run in progress"), 409
+        data = request.get_json(force=True)
+        provider = data.get("provider", "tiktok_shop")
+        country = (data.get("country") or "US").upper()
+        if country not in REGIONS:
+            country = "US"
+        if provider == "tiktok_shop" and not store.session_connected(uid):
+            return jsonify(error="Connect your TikTok account first"), 400
+        keyword = (data.get("keyword") or "").strip()
+        cmd = [sys.executable, "main.py", "products",
+               "--keyword", keyword,
+               "--country", country,
+               "--count", str(max(5, min(int(data.get("count", 30)), 100))),
+               "--provider", provider,
+               "--session", str(store.session_path(uid)),
+               "--out-dir", str(user_dir(uid))]
+        if not data.get("llm", True):
+            cmd.append("--no-llm")
+        st["log"].clear()
+        st.update(running=True, keyword=keyword or f"top sellers ({country})",
+                  exit_code=None)
+        threading.Thread(target=_runner,
+                         args=(uid, cmd, user_pipeline_env(uid)),
+                         daemon=True).start()
+    return jsonify(ok=True)
+
+
 @app.get("/api/status")
 def api_status():
     st = run_state(session["uid"])
     return jsonify(running=st["running"], keyword=st["keyword"],
                    exit_code=st["exit_code"], log=list(st["log"]))
+
+
+# -------------------------------------------------- TikTok session (login)
+
+connects = {}      # uid -> {"capturing","exit_code","log"}
+
+
+def connect_state(uid: int) -> dict:
+    with runs_lock:
+        if uid not in connects:
+            connects[uid] = {"capturing": False, "exit_code": None,
+                             "log": deque(maxlen=200)}
+        return connects[uid]
+
+
+def _connect_runner(uid: int, cmd, env):
+    cs = connect_state(uid)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            cwd=str(ROOT), env=env)
+    for line in proc.stdout:
+        cs["log"].append(line.rstrip())
+    proc.wait()
+    cs["exit_code"] = proc.returncode
+    cs["capturing"] = False
+
+
+@app.post("/api/tiktok/connect")
+def api_tiktok_connect():
+    uid = session["uid"]
+    cs = connect_state(uid)
+    with runs_lock:
+        if cs["capturing"]:
+            return jsonify(error="A login window is already open"), 409
+        region = (request.get_json(silent=True) or {}).get("region", "US").upper()
+        if region not in REGIONS:
+            region = "US"
+        cmd = [sys.executable, "main.py", "connect-tiktok",
+               "--session", str(store.session_path(uid)),
+               "--region", region]
+        cs["log"].clear()
+        cs.update(capturing=True, exit_code=None)
+        threading.Thread(target=_connect_runner,
+                         args=(uid, cmd, os.environ.copy()),
+                         daemon=True).start()
+    return jsonify(ok=True)
+
+
+@app.get("/api/tiktok/status")
+def api_tiktok_status():
+    uid = session["uid"]
+    cs = connect_state(uid)
+    return jsonify(connected=store.session_connected(uid),
+                   capturing=cs["capturing"], exit_code=cs["exit_code"],
+                   log=list(cs["log"]))
+
+
+@app.post("/api/tiktok/disconnect")
+def api_tiktok_disconnect():
+    store.clear_session(session["uid"])
+    return jsonify(ok=True)
 
 
 @app.get("/api/reports")
@@ -452,9 +550,9 @@ PAGE = r"""<!doctype html>
   button{width:100%;padding:11px;border:0;border-radius:8px;background:var(--accent);
     color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px}
   button:disabled{background:#5a2230;color:#caa;cursor:wait}
-  #log{background:#0a0b0e;border:1px solid var(--border);border-radius:8px;padding:10px;
-    font:11px/1.6 ui-monospace,Menlo,monospace;color:#9fe8a0;max-height:200px;
-    overflow-y:auto;white-space:pre-wrap;margin-top:14px;display:none}
+  #log,#connlog{background:#0a0b0e;border:1px solid var(--border);border-radius:8px;
+    padding:10px;font:11px/1.6 ui-monospace,Menlo,monospace;color:#9fe8a0;
+    max-height:200px;overflow-y:auto;white-space:pre-wrap;margin-top:14px;display:none}
   h2.side{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);
     margin:24px 0 8px}
   .report-item{padding:9px 12px;border-radius:8px;cursor:pointer;font-size:13px;
@@ -479,6 +577,23 @@ PAGE = r"""<!doctype html>
     font-size:13px;font-weight:600;cursor:pointer}
   #pdfBtn:hover{background:var(--accent2);color:#08222b}
   #pdfBtn:disabled{opacity:.5;cursor:wait;background:transparent;color:var(--accent2)}
+  /* mode toggle */
+  .modes{display:flex;gap:6px;background:var(--bg);border:1px solid var(--border);
+    border-radius:10px;padding:4px;margin-bottom:16px}
+  .modes button{flex:1;margin:0;padding:8px;border-radius:7px;background:transparent;
+    color:var(--dim);font-size:13px;font-weight:600}
+  .modes button.on{background:var(--accent);color:#fff}
+  /* tiktok connection */
+  .conn{background:var(--bg);border:1px solid var(--border);border-radius:10px;
+    padding:10px 12px;margin-bottom:6px}
+  .conn .st{display:flex;align-items:center;gap:7px;font-size:12px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#5a2230}
+  .dot.ok{background:#2ecc71}
+  .conn small{color:var(--dim);font-size:11px;display:block;margin-top:3px}
+  .conn .cbtns{display:flex;gap:8px;margin-top:9px}
+  .conn .cbtns button{margin:0;padding:8px;font-size:12px}
+  .conn button.sec{background:transparent;border:1px solid var(--border);color:var(--text)}
+  .conn button.sec:hover{border-color:var(--accent2);color:var(--accent2)}
   /* settings modal */
   #overlay{display:none;position:fixed;inset:0;background:rgba(5,6,9,.7);z-index:50;
     align-items:center;justify-content:center}
@@ -506,24 +621,62 @@ PAGE = r"""<!doctype html>
     <button class="iconbtn" title="Sign out" onclick="location.href='/logout'">⎋</button>
   </div>
 
-  <label>Keyword</label>
-  <input id="keyword" type="text" placeholder='e.g. skincare routine'>
-  <div class="row">
-    <div><label>Scrape count</label><input id="count" type="number" value="30" min="5" max="200"></div>
-    <div><label>Analyze top</label><input id="top" type="number" value="10" min="1" max="50"></div>
+  <div class="modes">
+    <button id="mTrends" class="on" onclick="setMode('trends')">🔥 Trends</button>
+    <button id="mProducts" onclick="setMode('products')">🛒 Products</button>
   </div>
-  <label>Provider</label>
-  <select id="provider">
-    <option value="auto">auto (apify if configured)</option>
-    <option value="apify">apify</option>
-    <option value="tiktokapi">tiktokapi (free, fragile)</option>
-    <option value="mock">mock (sample data)</option>
-  </select>
-  <div class="checks">
-    <label><input id="transcribe" type="checkbox" checked> Download + transcribe scripts (slower)</label>
-    <label><input id="llm" type="checkbox" checked> Claude analysis + playbook</label>
+
+  <div id="trendsPanel">
+    <label>Keyword</label>
+    <input id="keyword" type="text" placeholder='e.g. skincare routine'>
+    <div class="row">
+      <div><label>Scrape count</label><input id="count" type="number" value="30" min="5" max="200"></div>
+      <div><label>Analyze top</label><input id="top" type="number" value="10" min="1" max="50"></div>
+    </div>
+    <label>Provider</label>
+    <select id="provider">
+      <option value="auto">auto (apify if configured)</option>
+      <option value="apify">apify</option>
+      <option value="tiktokapi">tiktokapi (free, fragile)</option>
+      <option value="mock">mock (sample data)</option>
+    </select>
+    <div class="checks">
+      <label><input id="transcribe" type="checkbox" checked> Download + transcribe scripts (slower)</label>
+      <label><input id="llm" type="checkbox" checked> Claude analysis + playbook</label>
+    </div>
+    <button id="runBtn" onclick="startRun()">▶ Run analysis</button>
   </div>
-  <button id="runBtn" onclick="startRun()">▶ Run analysis</button>
+
+  <div id="productsPanel" style="display:none">
+    <div class="conn">
+      <div class="st"><span class="dot" id="ttDot"></span><span id="ttState">Checking…</span></div>
+      <small id="ttHint"></small>
+      <div class="cbtns">
+        <button id="ttConnect" onclick="connectTikTok()">Connect TikTok</button>
+        <button class="sec" id="ttDisc" onclick="disconnectTikTok()" style="display:none">Disconnect</button>
+      </div>
+    </div>
+    <div id="connlog"></div>
+
+    <label>Country / region</label>
+    <select id="pCountry"></select>
+    <label>Category or keyword <span style="color:var(--dim)">— blank = overall top sellers</span></label>
+    <input id="pKeyword" type="text" placeholder="e.g. skincare, kitchen gadgets">
+    <div class="row">
+      <div><label>Products</label><input id="pCount" type="number" value="30" min="5" max="100"></div>
+      <div><label>Source</label>
+        <select id="pProvider">
+          <option value="tiktok_shop">live (your session)</option>
+          <option value="mock">mock (sample)</option>
+        </select>
+      </div>
+    </div>
+    <div class="checks">
+      <label><input id="pLlm" type="checkbox" checked> Claude product analysis</label>
+    </div>
+    <button id="prodBtn" onclick="startProducts()">🛒 Find top products</button>
+  </div>
+
   <div id="log"></div>
 
   <h2 class="side">Reports</h2>
@@ -564,9 +717,86 @@ PAGE = r"""<!doctype html>
 </div>
 
 <script>
-let polling=null, activeSlug=null;
+const REGIONS={{ regions_json|safe }};
+let polling=null, activeSlug=null, connPoll=null, mode='trends';
 const KEYS=['apify_token','anthropic_api_key','tiktok_ms_token'];
 const clearKeys=new Set();
+
+function setMode(m){
+  mode=m;
+  document.getElementById('mTrends').classList.toggle('on',m==='trends');
+  document.getElementById('mProducts').classList.toggle('on',m==='products');
+  document.getElementById('trendsPanel').style.display=m==='trends'?'':'none';
+  document.getElementById('productsPanel').style.display=m==='products'?'':'none';
+  if(m==='products') loadTikTokStatus();
+}
+function populateCountries(){
+  const sel=document.getElementById('pCountry');
+  sel.innerHTML='';
+  for(const [code,label] of REGIONS){
+    const o=document.createElement('option');
+    o.value=code; o.textContent=label+' ('+code+')';
+    sel.appendChild(o);
+  }
+}
+/* ---------------- tiktok session ---------------- */
+async function loadTikTokStatus(){
+  const s=await (await fetch('/api/tiktok/status')).json();
+  const dot=document.getElementById('ttDot');
+  const state=document.getElementById('ttState');
+  const hint=document.getElementById('ttHint');
+  const connectBtn=document.getElementById('ttConnect');
+  const discBtn=document.getElementById('ttDisc');
+  const clog=document.getElementById('connlog');
+  if(s.capturing){
+    dot.className='dot'; state.textContent='Waiting for login…';
+    hint.textContent='Finish signing in inside the browser window that opened.';
+    connectBtn.disabled=true; connectBtn.textContent='⏳ Browser open…';
+    discBtn.style.display='none';
+    clog.style.display='block'; clog.textContent=(s.log||[]).join('\n');
+    clog.scrollTop=clog.scrollHeight;
+    if(!connPoll) connPoll=setInterval(loadTikTokStatus,1500);
+  }else{
+    if(connPoll){clearInterval(connPoll);connPoll=null;}
+    connectBtn.disabled=false;
+    if(s.connected){
+      dot.className='dot ok'; state.textContent='TikTok connected';
+      hint.textContent='Your session is saved — product research will use it.';
+      connectBtn.textContent='Reconnect'; discBtn.style.display='';
+    }else{
+      dot.className='dot'; state.textContent='Not connected';
+      hint.textContent='Connect once so the scraper can see TikTok Shop as you.';
+      connectBtn.textContent='Connect TikTok'; discBtn.style.display='none';
+    }
+    if(s.exit_code!==null && !s.connected && (s.log||[]).length){
+      clog.style.display='block'; clog.textContent=(s.log||[]).join('\n');
+    }
+  }
+}
+async function connectTikTok(){
+  const region=document.getElementById('pCountry').value||'US';
+  const r=await fetch('/api/tiktok/connect',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({region})});
+  if(!r.ok){alert((await r.json()).error);return}
+  loadTikTokStatus();
+}
+async function disconnectTikTok(){
+  if(!confirm('Forget the saved TikTok session on this machine?')) return;
+  await fetch('/api/tiktok/disconnect',{method:'POST'});
+  document.getElementById('connlog').style.display='none';
+  loadTikTokStatus();
+}
+async function startProducts(){
+  const body={keyword:val('pKeyword'),country:document.getElementById('pCountry').value,
+    count:+val('pCount'),provider:document.getElementById('pProvider').value,
+    llm:chk('pLlm')};
+  const r=await fetch('/api/products/run',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok){alert((await r.json()).error);return}
+  document.getElementById('log').style.display='block';
+  setRunning(true); poll();
+  polling=setInterval(poll,2000);
+}
 
 async function loadMe(){
   const u=await (await fetch('/api/me')).json();
@@ -590,6 +820,8 @@ function chk(id){return document.getElementById(id).checked}
 function setRunning(on){
   const b=document.getElementById('runBtn');
   b.disabled=on; b.textContent=on?'⏳ Running…':'▶ Run analysis';
+  const pb=document.getElementById('prodBtn');
+  pb.disabled=on; pb.textContent=on?'⏳ Running…':'🛒 Find top products';
 }
 async function poll(){
   const s=await (await fetch('/api/status')).json();
@@ -598,11 +830,8 @@ async function poll(){
   if(!s.running){
     setRunning(false);
     if(polling){clearInterval(polling);polling=null;}
-    await loadReports();
-    if(s.exit_code===0 && s.keyword){
-      const slug=s.keyword.toLowerCase().replace(/[^a-z0-9]/g,'-').replace(/^-+|-+$/g,'').slice(0,60);
-      openReport(slug);
-    }
+    const list=await loadReports();
+    if(s.exit_code===0 && list.length) openReport(list[0].slug);
   }
 }
 async function loadReports(){
@@ -616,6 +845,7 @@ async function loadReports(){
     d.onclick=()=>openReport(r.slug);
     el.appendChild(d);
   }
+  return list;
 }
 async function openReport(slug){
   const r=await fetch('/api/report/'+slug);
@@ -688,7 +918,7 @@ async function saveSettings(){
   } else alert('Save failed');
 }
 /* ---------------- init ---------------- */
-loadMe(); loadReports();
+loadMe(); loadReports(); populateCountries();
 fetch('/api/status').then(r=>r.json()).then(s=>{
   if(s.running){document.getElementById('log').style.display='block';
     setRunning(true);polling=setInterval(poll,2000);}
@@ -699,7 +929,8 @@ fetch('/api/status').then(r=>r.json()).then(s=>{
 
 @app.get("/")
 def index():
-    return render_template_string(PAGE)
+    regions = [[code, label] for code, (label, _loc, _sym) in REGIONS.items()]
+    return render_template_string(PAGE, regions_json=json.dumps(regions))
 
 
 if __name__ == "__main__":

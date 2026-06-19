@@ -1,6 +1,8 @@
 """SQLite-backed user + per-user settings storage for the web app."""
+import json
 import secrets
 import sqlite3
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +11,7 @@ DATA = ROOT / "data"
 DB = DATA / "app.db"
 
 SETTING_KEYS = ("apify_token", "tiktok_ms_token", "anthropic_api_key")
+AUTH_COOKIES = ("sessionid", "sessionid_ss")
 
 
 def _conn() -> sqlite3.Connection:
@@ -77,6 +80,37 @@ def get_settings(uid: int) -> dict:
         row = c.execute("SELECT * FROM settings WHERE user_id=?",
                         (uid,)).fetchone()
         return {k: row[k] or "" for k in SETTING_KEYS}
+
+
+def session_path(uid: int) -> Path:
+    """Where this user's captured TikTok login session lives."""
+    d = DATA / f"u{uid}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "tiktok_session.json"
+
+
+def session_connected(uid: int) -> bool:
+    """True if a saved session has a live auth cookie (not expired)."""
+    f = session_path(uid)
+    if not f.exists():
+        return False
+    try:
+        state = json.loads(f.read_text())
+    except (ValueError, OSError):
+        return False
+    now = time.time()
+    for c in state.get("cookies", []):
+        if c.get("name") in AUTH_COOKIES and c.get("value"):
+            exp = c.get("expires", -1)
+            if exp in (-1, 0) or exp > now:
+                return True
+    return False
+
+
+def clear_session(uid: int) -> None:
+    f = session_path(uid)
+    if f.exists():
+        f.unlink()
 
 
 def save_settings(uid: int, updates: dict) -> None:

@@ -24,6 +24,53 @@ def slugify(s: str) -> str:
     return "".join(c if c.isalnum() else "-" for c in s.lower()).strip("-")[:60]
 
 
+def cmd_products(args):
+    """Find top-selling TikTok Shop products for a keyword + country."""
+    from src.shop import get_product_provider
+    from src.shop.models import rank_products, REGIONS
+    from src.shop import analyzer as shop_analyzer
+    from src.shop import report as shop_report
+
+    keyword = args.keyword or ""
+    country = args.country if args.country in REGIONS else "US"
+    slug = slugify(f"products-{country}-{keyword or 'top'}")
+    out_root = Path(args.out_dir) / slug
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    provider = get_product_provider(args.provider)
+    print(f"[1/3] Scraping TikTok Shop ({country}) for "
+          f"'{keyword or 'top sellers'}' via {provider.name}...")
+    products = provider.search(keyword, country=country, count=args.count,
+                               session_path=args.session, on_log=print)
+
+    if products:
+        products = rank_products(products)
+        print(f"[2/3] Ranked {len(products)} products by units sold + revenue")
+    else:
+        print("[2/3] No products extracted — writing a diagnostic report.")
+
+    raw = out_root / "products_raw.json"
+    raw.write_text(json.dumps([p.to_dict() for p in products],
+                              indent=2, ensure_ascii=False))
+
+    print("[3/3] Analyzing...")
+    heur = shop_analyzer.heuristic_product_patterns(products)
+    claude_md = None
+    if args.llm and products:
+        claude_md = shop_analyzer.claude_product_analysis(products, keyword, country)
+
+    md = shop_report.build_product_report(keyword, country, products, heur, claude_md)
+    (out_root / "report.md").write_text(md)
+    print(f"\nDone. Report: {out_root / 'report.md'}")
+
+
+def cmd_connect(args):
+    """Open a browser so the user can log into TikTok; save the session."""
+    from src.shop.login_capture import capture
+    ok = capture(args.session, region=args.region, timeout=args.timeout)
+    sys.exit(0 if ok else 1)
+
+
 def cmd_run(args):
     keyword = args.keyword
     out_root = Path(args.out_dir) / slugify(keyword)
@@ -107,6 +154,33 @@ def main():
     r.add_argument("--out-dir", default=str(ROOT / "output"),
                    help="base output directory (default ./output)")
     r.set_defaults(func=cmd_run)
+
+    # --- top-selling products -------------------------------------------
+    pr = sub.add_parser("products",
+                        help="find top-selling TikTok Shop products")
+    pr.add_argument("--keyword", default="",
+                    help='product/category, e.g. "skincare" (blank = top sellers)')
+    pr.add_argument("--country", default="US",
+                    help="region code: US, GB, ID, MY, TH, VN, PH, SG, ...")
+    pr.add_argument("--count", type=int, default=30,
+                    help="products to collect before ranking (default 30)")
+    pr.add_argument("--provider", default="tiktok_shop",
+                    choices=["tiktok_shop", "mock"])
+    pr.add_argument("--session", default="",
+                    help="path to the saved TikTok session json")
+    pr.add_argument("--no-llm", dest="llm", action="store_false",
+                    help="skip the Claude analysis (ranked table only)")
+    pr.add_argument("--out-dir", default=str(ROOT / "output"))
+    pr.set_defaults(func=cmd_products)
+
+    # --- connect a TikTok login session ---------------------------------
+    c = sub.add_parser("connect-tiktok",
+                       help="open a browser to log into TikTok and save the session")
+    c.add_argument("--session", required=True,
+                   help="path to write the saved session json")
+    c.add_argument("--region", default="US")
+    c.add_argument("--timeout", type=int, default=300)
+    c.set_defaults(func=cmd_connect)
 
     args = p.parse_args()
     args.func(args)

@@ -19,7 +19,7 @@ cd tiktok-trend-analyzer
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-playwright install chromium      # only needed for the free TikTokApi provider
+playwright install chromium      # needed for product research, TikTok login, PDF export
 cp .env.example .env             # then fill in your keys
 ```
 
@@ -67,6 +67,41 @@ Click the gear icon in the sidebar to set your own Apify token, Anthropic API
 key, and TikTok ms_token. Keys are stored per account in `data/app.db` and are
 masked in the UI. Any key you don't set personally falls back to the
 server-wide value in `.env`, so a solo setup keeps working with zero clicks.
+
+## Product research — top-selling TikTok Shop products
+
+Switch the sidebar to **🛒 Products** to find what's actually selling on TikTok
+Shop, ranked by **units sold** with a **revenue proxy** (price × units sold).
+
+```
+Connect TikTok (you log in) ──► saved session ──► headless scrape by country
+                                                          │
+   report.md (ranked table + Claude "how to sell")  ◄─── rank by units sold
+```
+
+1. **Connect TikTok** — click the button; a real browser window opens. **You**
+   sign in to TikTok yourself (the app never sees or types your password). Once
+   the login is detected, your session is saved to `data/u<id>/tiktok_session.json`
+   and reused for headless scraping.
+2. **Pick a country** (US, UK, ID, MY, TH, VN, PH, SG, EU markets…), optionally a
+   **category/keyword** (blank = overall top sellers), and hit **Find top products**.
+3. You get a ranked report (units sold, est. revenue, rating, shop) plus an
+   optional Claude breakdown — why each product sells, target buyer, ad-angle
+   bank, pricing/offer ideas — exportable to PDF like any other report.
+
+Honest limits: TikTok exposes **units sold**, not verified GMV, so "est. revenue"
+is a price × units estimate, and sold counts are cumulative (lifetime). For true
+GMV/time-window data you'd need a paid provider (Kalodata, FastMoss, EchoTik).
+Use `--provider mock` (or the **mock** source in the UI) to try the full pipeline
+with bundled sample products — no login required.
+
+```bash
+# CLI: connect once, then research
+python main.py connect-tiktok --session data/u1/tiktok_session.json --region US
+python main.py products --keyword skincare --country US --count 30 \
+       --session data/u1/tiktok_session.json
+python main.py products --provider mock --country US --no-llm   # offline demo
+```
 
 ## CLI usage
 
